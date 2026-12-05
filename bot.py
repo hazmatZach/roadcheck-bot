@@ -294,6 +294,35 @@ def analyze_wind_impact(travel_dir: str, wind_dir_str: str, wind_speed_str: str)
     return f"\n🧭 **{abbr} Impact:** {impact}"
 
 
+def parse_hours_input(raw: str) -> float | None:
+    """Parses '4:30' or '4.5' into decimal hours. Returns None if invalid."""
+    cleaned = raw.strip()
+    if ":" in cleaned:
+        parts = cleaned.split(":")
+        if len(parts) != 2:
+            return None
+        try:
+            hrs = int(parts[0])
+            mins = int(parts[1])
+            if hrs < 0 or mins < 0 or mins >= 60:
+                return None
+            return hrs + (mins / 60.0)
+        except ValueError:
+            return None
+    try:
+        val = float(cleaned)
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
+def fmt_hm(hours: float) -> str:
+    """Formats decimal hours into 'H:MM'."""
+    total_mins = max(0, int(round(hours * 60)))
+    h, m = divmod(total_mins, 60)
+    return f"{h}:{m:02d}"
+
+
 class DotLinkView(discord.ui.View):
     def __init__(self, state: str, url: str):
         super().__init__()
@@ -306,15 +335,14 @@ class RoadCheckBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        if os.getenv("SYNC_COMMANDS", "1") == "1":
-            try:
-                synced = await self.tree.sync()
-                print(f"Synced {len(synced)} slash command(s).")
-            except discord.HTTPException as e:
-                if e.status == 429:
-                    print("⚠️ Rate-limited on command sync (429). Skipping sync—existing commands still work.")
-                else:
-                    raise
+        try:
+            synced = await self.tree.sync()
+            print(f"Synced {len(synced)} slash command(s).")
+        except discord.HTTPException as e:
+            if e.status == 429:
+                print("⚠️ Shared-IP 429 on command sync. Skipping sync for now.")
+            else:
+                raise
 
 
 bot = RoadCheckBot()
@@ -867,6 +895,115 @@ async def truckstops(interaction: discord.Interaction, city: str, state: str):
     view.add_item(discord.ui.Button(label="Open Truck Stops in Google Maps", url=maps_url, style=discord.ButtonStyle.link))
 
     await interaction.followup.send(embed=embed, view=view)
+
+
+@bot.tree.command(name="splitsleeper", description="Calculate FMCSA 8/2 & 7/3 split-sleeper berth drive and 14-hour window math")
+@app_commands.describe(
+    drive_used="Driving hours used since last reset or valid split pair (e.g., 5:30 or 5.5)",
+    shift_used="Total 14-hour shift window elapsed (e.g., 8:15 or 8.25)",
+    first_break="Optional: Qualifying first split break already completed today"
+)
+@app_commands.choices(first_break=[
+    app_commands.Choice(name="None yet (Starting first half of split)", value="none"),
+    app_commands.Choice(name="2+ hrs Off-Duty / Sleeper (8/2 short half done)", value="2hr"),
+    app_commands.Choice(name="3+ hrs Off-Duty / Sleeper (7/3 short half done)", value="3hr"),
+    app_commands.Choice(name="7+ hrs Sleeper Berth (7/3 long half done)", value="7hr"),
+    app_commands.Choice(name="8+ hrs Sleeper Berth (8/2 long half done)", value="8hr"),
+])
+async def splitsleeper(
+    interaction: discord.Interaction,
+    drive_used: str,
+    shift_used: str,
+    first_break: app_commands.Choice[str] | None = None
+):
+    d_used = parse_hours_input(drive_used)
+    s_used = parse_hours_input(shift_used)
+
+    if d_used is None or s_used is None or d_used > 11.0 or s_used > 14.0:
+        await interaction.response.send_message(
+            "❌ Enter valid hours (e.g., `5:30` or `5.5`) with **Drive ≤ 11:00** and **Shift ≤ 14:00**.",
+            ephemeral=True
+        )
+        return
+
+    if d_used > s_used:
+        await interaction.response.send_message(
+            "❌ **Drive used** cannot be greater than total **14-hour shift window elapsed**.",
+            ephemeral=True
+        )
+        return
+
+    stage = first_break.value if first_break else "none"
+    drive_left_now = max(0.0, 11.0 - d_used)
+    shift_left_now = max(0.0, 14.0 - s_used)
+    usable_now = min(drive_left_now, shift_left_now)
+
+    embed = discord.Embed(
+        title="🛏️ FMCSA Split-Sleeper Berth Calculator (8/2 & 7/3)",
+        description=(
+            f"**Logged Since Last Qualifying Period:** `{fmt_hm(d_used)}` Drive • `{fmt_hm(s_used)}` Shift\n"
+            f"**Available Right Now (Before Break):** **`{fmt_hm(usable_now)}`** "
+            f"*(Drive: `{fmt_hm(drive_left_now)}` | 14h Window: `{fmt_hm(shift_left_now)}`)*"
+        ),
+        color=discord.Color.blue()
+    )
+
+    if stage == "none":
+        embed.add_field(
+            name="Option A — 7/3 Split (Take First Half Now)",
+            value=(
+                f"• **Short First (`3:00+` Off-Duty or Sleeper):** Pauses your 14h clock. "
+                f"After break, you still have **`{fmt_hm(usable_now)}`** usable drive time before needing your **`7:00+` Sleeper Berth** second half.\n"
+                f"• **Long First (`7:00+` Sleeper Berth):** Pauses your 14h clock. "
+                f"After break, you have **`{fmt_hm(usable_now)}`** usable drive time before needing your **`3:00+` Off-Duty/Sleeper** second half."
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="Option B — 8/2 Split (Take First Half Now)",
+            value=(
+                f"• **Short First (`2:00+` Off-Duty or Sleeper):** Pauses your 14h clock. "
+                f"After break, you still have **`{fmt_hm(usable_now)}`** usable drive time before needing your **`8:00+` Sleeper Berth** second half.\n"
+                f"• **Long First (`8:00+` Sleeper Berth):** Pauses your 14h clock. "
+                f"After break, you have **`{fmt_hm(usable_now)}`** usable drive time before needing your **`2:00+` Off-Duty/Sleeper** second half."
+            ),
+            inline=False
+        )
+    else:
+        pair_map = {
+            "2hr": ("8/2 Split", "8:00+ consecutive hours in Sleeper Berth", "2:00+ Off-Duty/Sleeper"),
+            "8hr": ("8/2 Split", "2:00+ consecutive hours Off-Duty or Sleeper", "8:00+ Sleeper Berth"),
+            "3hr": ("7/3 Split", "7:00+ consecutive hours in Sleeper Berth", "3:00+ Off-Duty/Sleeper"),
+            "7hr": ("7/3 Split", "3:00+ consecutive hours Off-Duty or Sleeper", "7:00+ Sleeper Berth"),
+        }
+        split_name, needed_break, first_label = pair_map[stage]
+
+        embed.add_field(
+            name=f"✅ Completing Your {split_name} Pair",
+            value=(
+                f"• **First Half Logged:** {first_label}\n"
+                f"• **Second Half Required Now:** **`{needed_break}`**\n"
+                f"• **What You Regain Afterward:** Your 11h drive and 14h window recalculate from the **end of your first break**—"
+                f"anything driven *before* that first break drops off your clocks.\n"
+                f"• **If All `{fmt_hm(d_used)}` Drive / `{fmt_hm(s_used)}` Shift Was After First Break:** "
+                f"You will have **`{fmt_hm(drive_left_now)}`** Drive and **`{fmt_hm(shift_left_now)}`** Shift left once your `{needed_break.split()[0]}` break finishes."
+            ),
+            inline=False
+        )
+
+    embed.add_field(
+        name="📋 Key FMCSA Split Rules (49 CFR § 395.1(g))",
+        value=(
+            "• Total combined break time must equal **at least 10 hours** (`8+2` or `7+3`).\n"
+            "• The **7-hour or 8-hour** period **must be spent entirely in the Sleeper Berth**.\n"
+            "• The **2-hour or 3-hour** period can be **Off-Duty, Sleeper Berth, or any combination**.\n"
+            "• Neither qualifying period counts against your 14-hour driving window once paired."
+        ),
+        inline=False
+    )
+    embed.set_footer(text="Always verify against your ELD clock and 70-hour/8-day cycle limit.")
+
+    await interaction.response.send_message(embed=embed)
 
 
 async def handle_health(request):
