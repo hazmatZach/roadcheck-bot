@@ -202,6 +202,18 @@ MAJOR_CHAIN_KEYWORDS = (
     "jubitz", "town pump", "coffee cup"
 )
 
+TRUCK_WASH_REGEX = (
+    r"Blue Beacon|Streakin.*Beacon|Truck Wash|Trailer Wash|Washout|Wash Out|"
+    r"Danny's.*Wash|Eagle.*Truck Wash|Pride.*Truck Wash|Speedco.*Wash|Boss.*Wash|"
+    r"Tank.*Wash|Reefer.*Wash|Fleet Wash"
+)
+
+TRUCK_WASH_KEYWORDS = (
+    "blue beacon", "streakin", "truck wash", "trailer wash", "washout",
+    "wash out", "tank wash", "reefer wash", "fleet wash", "semi wash",
+    "tractor wash", "danny's", "dannys", "truckomat"
+)
+
 DIR_CONFIG = {
     "Northbound": {"abbr": "NB", "opp_tokens": {"S", "SB", "SOUTH", "SOUTHBOUND"}, "bearing": 0, "dlat": 0.06, "dlon": 0.0},
     "Southbound": {"abbr": "SB", "opp_tokens": {"N", "NB", "NORTH", "NORTHBOUND"}, "bearing": 180, "dlat": -0.06, "dlon": 0.0},
@@ -1126,6 +1138,176 @@ async def axle(
     embed.set_footer(text="Re-weigh after sliding axles • State non-interstate limits and APU exemptions may vary.")
 
     await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="truckwash", description="Find Blue Beacon, commercial truck washes, and trailer washout bays within ~35 mi")
+@app_commands.describe(
+    city="City or town name (e.g., Wytheville)",
+    state="2-letter state abbreviation (e.g., VA, OH, MD)",
+    service_type="Optional: Filter for exterior truck wash or trailer washout bays"
+)
+@app_commands.choices(service_type=[
+    app_commands.Choice(name="All Truck Washes & Trailer Washouts", value="all"),
+    app_commands.Choice(name="Trailer Washout Bays (Reefer / Van / Tanker)", value="washout"),
+    app_commands.Choice(name="Tractor-Trailer Exterior Wash", value="wash"),
+])
+async def truckwash(
+    interaction: discord.Interaction,
+    city: str,
+    state: str,
+    service_type: Optional[app_commands.Choice[str]] = None
+):
+    await interaction.response.defer(thinking=True)
+    st = state.strip().upper()
+    cty = city.strip().title()
+    mode = service_type.value if service_type else "all"
+
+    async with aiohttp.ClientSession() as session:
+        loc = await geocode_location(session, "I-0", cty, st)
+        if not loc:
+            await interaction.followup.send(f"❌ Could not find **{cty}, {st}**. Check spelling and use a 2-letter state code.")
+            return
+
+        _, _, lat, lon = loc
+        s, w, n, e = lat - 0.50, lon - 0.62, lat + 0.50, lon + 0.62
+        overpass_query = f"""
+        [out:json][timeout:10];
+        (
+          node["amenity"="car_wash"]["hgv"="yes"]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["amenity"="car_wash"]["hgv"="yes"]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          node["amenity"="car_wash"]["truck"="yes"]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["amenity"="car_wash"]["truck"="yes"]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          node["amenity"="car_wash"]["name"~"{TRUCK_WASH_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["amenity"="car_wash"]["name"~"{TRUCK_WASH_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          node["name"~"{TRUCK_WASH_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["name"~"{TRUCK_WASH_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+        );
+        out center 30;
+        """
+
+        mirrors = [
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter"
+        ]
+        results_list = []
+        seen_locations = []
+
+        def matches_filter(label_text: str) -> bool:
+            low = label_text.lower()
+            if "car wash" in low and not any(k in low for k in TRUCK_WASH_KEYWORDS):
+                return False
+            if mode == "washout":
+                return any(k in low for k in ("washout", "wash out", "blue beacon", "streakin", "tank wash", "reefer", "trailer wash"))
+            if mode == "wash":
+                return any(k in low for k in TRUCK_WASH_KEYWORDS)
+            return True
+
+        def build_badges(name_str: str, tags: dict) -> str:
+            low = f"{name_str} {tags.get('description', '')}".lower()
+            badges = []
+            if any(k in low for k in ("blue beacon", "streakin", "washout", "wash out", "trailer wash", "reefer")):
+                badges.append("Trailer Washout")
+            if any(k in low for k in ("tank wash", "tanker", "qualawash", "bulk")):
+                badges.append("Tanker Wash")
+            if tags.get("hgv") == "yes" or "truck wash" in low or "blue beacon" in low:
+                badges.append("Tractor-Trailer Bay")
+            return f" `[{', '.join(badges)}]`" if badges else ""
+
+        for url in mirrors:
+            try:
+                async with session.post(url, data={"data": overpass_query}, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        continue
+                    osm_data = await resp.json()
+                    for el in osm_data.get("elements", []):
+                        tags = el.get("tags", {})
+                        name = tags.get("name") or tags.get("brand") or ""
+                        if not name:
+                            continue
+                        if not (tags.get("hgv") == "yes" or tags.get("truck") == "yes" or any(k in name.lower() for k in TRUCK_WASH_KEYWORDS)):
+                            continue
+                        if not matches_filter(name):
+                            continue
+
+                        s_lat = el.get("lat") or el.get("center", {}).get("lat")
+                        s_lon = el.get("lon") or el.get("center", {}).get("lon")
+                        if not s_lat or not s_lon:
+                            continue
+                        s_lat, s_lon = float(s_lat), float(s_lon)
+
+                        if any(haversine_miles(s_lat, s_lon, prev_lat, prev_lon) < 0.25 for prev_lat, prev_lon in seen_locations):
+                            continue
+                        seen_locations.append((s_lat, s_lon))
+
+                        dist = haversine_miles(lat, lon, s_lat, s_lon)
+                        street = tags.get("addr:street", "")
+                        exit_ref = tags.get("ref", "")
+                        detail = f" ({street})" if street else (f" (Exit {exit_ref})" if exit_ref else "")
+                        badge_str = build_badges(name, tags)
+                        results_list.append((dist, f"• **{name}**{detail} — **~{dist:.1f} mi**{badge_str}"))
+                    if results_list:
+                        break
+            except Exception:
+                continue
+
+        if TOMTOM_API_KEY and len(results_list) < 5:
+            search_queries = ("Blue Beacon Truck Wash", "truck wash", "trailer washout")
+            for q in search_queries:
+                try:
+                    tt_url = (
+                        f"https://api.tomtom.com/search/2/search/{urllib.parse.quote(q)}.json"
+                        f"?key={TOMTOM_API_KEY}&lat={lat:.5f}&lon={lon:.5f}&radius=56000&limit=6"
+                    )
+                    async with session.get(tt_url) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            for r in data.get("results", []):
+                                name = r.get("poi", {}).get("name", "")
+                                if not name or not any(k in name.lower() for k in TRUCK_WASH_KEYWORDS):
+                                    continue
+                                if not matches_filter(name):
+                                    continue
+                                pos = r.get("position", {})
+                                s_lat, s_lon = float(pos.get("lat", 0)), float(pos.get("lon", 0))
+                                if any(haversine_miles(s_lat, s_lon, prev_lat, prev_lon) < 0.25 for prev_lat, prev_lon in seen_locations):
+                                    continue
+                                seen_locations.append((s_lat, s_lon))
+                                dist = r.get("dist", 0) / 1609.34
+                                addr = r.get("address", {}).get("streetName", "")
+                                detail = f" ({addr})" if addr else ""
+                                badge_str = build_badges(name, {})
+                                results_list.append((dist, f"• **{name}**{detail} — **~{dist:.1f} mi**{badge_str}"))
+                except Exception:
+                    continue
+
+    if not results_list:
+        await interaction.followup.send(
+            f"No commercial truck washes or trailer washout bays found within ~35 miles of **{cty}, {st}**."
+        )
+        return
+
+    results_list.sort(key=lambda x: x[0])
+    top_washes = [line for _, line in results_list[:10]]
+
+    title_prefix = {
+        "all": "🚿 Truck Washes & Trailer Washouts",
+        "washout": "💦 Trailer Washout Bays",
+        "wash": "🚛 Commercial Truck Washes"
+    }[mode]
+
+    embed = discord.Embed(
+        title=f"{title_prefix} Near {cty}, {st}",
+        description="\n".join(top_washes),
+        color=discord.Color.teal()
+    )
+    embed.set_footer(text="Commercial truck washes & washout bays within ~35 mi • Call ahead for tanker/hazmat washouts.")
+
+    maps_query = "trailer+washout+near+" if mode == "washout" else "truck+wash+trailer+washout+near+"
+    maps_url = f"https://www.google.com/maps/search/{maps_query}{urllib.parse.quote(f'{cty}, {st}')}/@{lat},{lon},10z"
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Open Wash Locations in Google Maps", url=maps_url, style=discord.ButtonStyle.link))
+
+    await interaction.followup.send(embed=embed, view=view)
 
 
 async def handle_health(request):
