@@ -2,6 +2,7 @@ import asyncio
 import math
 import os
 import re
+from typing import Optional
 import urllib.parse
 import aiohttp
 from aiohttp import web
@@ -254,8 +255,7 @@ def is_major_truck_stop(name: str, brand: str = "") -> bool:
     return bool(re.search(r"\bTA\b", f"{name} {brand}"))
 
 
-def is_opposite_direction_only(roads: list[str], direction: str) -> bool:
-    """Returns True if every road tag on an incident belongs strictly to the opposite travel direction."""
+def is_opposite_direction_only(roads: list, direction: str) -> bool:
     opp_tokens = DIR_CONFIG[direction]["opp_tokens"]
     if not roads:
         return False
@@ -294,8 +294,7 @@ def analyze_wind_impact(travel_dir: str, wind_dir_str: str, wind_speed_str: str)
     return f"\n🧭 **{abbr} Impact:** {impact}"
 
 
-def parse_hours_input(raw: str) -> float | None:
-    """Parses '4:30' or '4.5' into decimal hours. Returns None if invalid."""
+def parse_hours_input(raw: str) -> Optional[float]:
     cleaned = raw.strip()
     if ":" in cleaned:
         parts = cleaned.split(":")
@@ -317,7 +316,6 @@ def parse_hours_input(raw: str) -> float | None:
 
 
 def fmt_hm(hours: float) -> str:
-    """Formats decimal hours into 'H:MM'."""
     total_mins = max(0, int(round(hours * 60)))
     h, m = divmod(total_mins, 60)
     return f"{h}:{m:02d}"
@@ -588,7 +586,6 @@ async def get_osm_stops(session: aiohttp.ClientSession, lat: float, lon: float, 
 
 
 async def lookup_un_live(session: aiohttp.ClientSession, clean_query: str):
-    """Queries NIH PubChem / CAMEO data for any UN/NA number or chemical name."""
     search_term = f"UN{clean_query}" if clean_query.isdigit() else clean_query
     encoded = urllib.parse.quote(search_term)
     cid_url = f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{encoded}/cids/JSON"
@@ -914,7 +911,7 @@ async def splitsleeper(
     interaction: discord.Interaction,
     drive_used: str,
     shift_used: str,
-    first_break: app_commands.Choice[str] | None = None
+    first_break: Optional[app_commands.Choice[str]] = None
 ):
     d_used = parse_hours_input(drive_used)
     s_used = parse_hours_input(shift_used)
@@ -1002,6 +999,131 @@ async def splitsleeper(
         inline=False
     )
     embed.set_footer(text="Always verify against your ELD clock and 70-hour/8-day cycle limit.")
+
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="axle", description="Check federal axle weights, 80,000 lb gross limit, and tandem/5th-wheel slide holes")
+@app_commands.describe(
+    steer="Steer axle weight in lbs (e.g., 11650)",
+    drives="Drive tandem group weight in lbs (e.g., 34750)",
+    trailer="Trailer tandem group weight in lbs (e.g., 33100)",
+    hole_lbs="Optional: Weight shift per trailer tandem hole in lbs (default: 250 lbs for 4-in spacing)"
+)
+async def axle(
+    interaction: discord.Interaction,
+    steer: int,
+    drives: int,
+    trailer: int,
+    hole_lbs: int = 250
+):
+    if steer <= 0 or drives <= 0 or trailer <= 0:
+        await interaction.response.send_message(
+            "❌ Enter positive scale weights in pounds for **Steer**, **Drives**, and **Trailer**.",
+            ephemeral=True
+        )
+        return
+
+    if hole_lbs < 100 or hole_lbs > 1000:
+        await interaction.response.send_message(
+            "❌ Enter a realistic **hole transfer** (`100–1000 lbs`).",
+            ephemeral=True
+        )
+        return
+
+    gross = steer + drives + trailer
+    gross_limit = 80000
+    drive_limit = 34000
+    trailer_limit = 34000
+
+    gross_ok = gross <= gross_limit
+    drive_ok = drives <= drive_limit
+    trailer_ok = trailer <= trailer_limit
+    all_legal = gross_ok and drive_ok and trailer_ok
+
+    def fmt_group(label: str, actual: int, limit: int, note: str = "") -> str:
+        diff = actual - limit
+        if diff <= 0:
+            return f"🟢 **{label}:** `{actual:,} lbs` *(Under {limit:,} limit by {abs(diff):,} lbs)*{note}"
+        return f"🔴 **{label}:** `{actual:,} lbs` *(**OVER {limit:,} limit by {diff:,} lbs**)*{note}"
+
+    steer_note = " *(Verify steer tire & front axle GAWR; federal cap is 20,000 lbs)*"
+    steer_badge = "🟢" if steer <= 13200 else "🟡"
+    steer_line = f"{steer_badge} **Steer Axle:** `{steer:,} lbs`{steer_note}"
+
+    breakdown = "\n".join([
+        fmt_group("Gross Weight", gross, gross_limit),
+        steer_line,
+        fmt_group("Drive Tandems", drives, drive_limit),
+        fmt_group("Trailer Tandems", trailer, trailer_limit),
+    ])
+
+    advice = []
+    if not gross_ok:
+        over_gross = gross - gross_limit
+        advice.append(
+            f"• **Over Gross (`+{over_gross:,} lbs`):** Sliding axles will not reduce gross weight—freight must be reworked or lightened."
+        )
+
+    if drives > drive_limit and trailer <= trailer_limit:
+        over_d = drives - drive_limit
+        room_t = trailer_limit - trailer
+        if over_d <= room_t:
+            holes = math.ceil(over_d / hole_lbs)
+            advice.append(
+                f"• **Drives Heavy (`+{over_d:,} lbs`):** Slide trailer tandems **FORWARD (toward kingpin)** "
+                f"approximately **{holes} hole(s)** *(~{holes * hole_lbs:,} lbs shifted to trailer)*."
+            )
+        else:
+            advice.append(
+                f"• **Drives Heavy (`+{over_d:,} lbs`):** Trailer tandems only have `{room_t:,} lbs` of headroom before hitting `34,000 lbs`. "
+                f"Slide tandems **FORWARD** as far as possible and consider sliding the **5th wheel forward** if steer axle rating allows."
+            )
+    elif trailer > trailer_limit and drives <= drive_limit:
+        over_t = trailer - trailer_limit
+        room_d = drive_limit - drives
+        if over_t <= room_d:
+            holes = math.ceil(over_t / hole_lbs)
+            advice.append(
+                f"• **Trailer Heavy (`+{over_t:,} lbs`):** Slide trailer tandems **BACK (toward rear doors)** "
+                f"approximately **{holes} hole(s)** *(~{holes * hole_lbs:,} lbs shifted to drives)*."
+            )
+        else:
+            advice.append(
+                f"• **Trailer Heavy (`+{over_t:,} lbs`):** Drives only have `{room_d:,} lbs` of headroom before hitting `34,000 lbs`—freight may need to be shifted forward at the shipper."
+            )
+    elif drives > drive_limit and trailer > trailer_limit:
+        advice.append(
+            "• **Both Tandems Over 34,000 lbs:** Sliding trailer tandems alone cannot legalize both groups—check if your steer axle can take weight via sliding the **5th wheel forward** or rework the load."
+        )
+
+    if steer > 13200:
+        advice.append(
+            f"• **Heavy Steer (`{steer:,} lbs`):** Confirm sidewall max load on both steer tires and front axle rating; sliding the **5th wheel BACK** transfers weight from steer to drives."
+        )
+
+    if not advice:
+        advice.append("✅ **Good to roll!** All axle groups and gross weight are within standard federal interstate limits.")
+
+    color = discord.Color.green() if all_legal else discord.Color.red()
+    embed = discord.Embed(
+        title="⚖️ CAT Scale & Axle Weight Calculator",
+        description=breakdown,
+        color=color
+    )
+    embed.add_field(
+        name="🔧 Slide & Weight Adjustment Plan",
+        value="\n".join(advice),
+        inline=False
+    )
+    embed.add_field(
+        name="📏 State Kingpin-to-Rear-Axle (KPRA) Note",
+        value=(
+            "Sliding tandems **BACK** increases KPRA—verify state limits (e.g., **40 ft** in CA, **41 ft** in NY/CT/FL/IL/IN/MN/WI) before stretching."
+        ),
+        inline=False
+    )
+    embed.set_footer(text="Re-weigh after sliding axles • State non-interstate limits and APU exemptions may vary.")
 
     await interaction.response.send_message(embed=embed)
 
