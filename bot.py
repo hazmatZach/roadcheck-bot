@@ -1,8 +1,10 @@
+import asyncio
 import math
 import os
 import re
 import urllib.parse
 import aiohttp
+from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -63,6 +65,142 @@ US_STATES = {
     "VA": "Virginia", "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming"
 }
 
+HAZMAT_DB = {
+    "1005": {
+        "name": "Ammonia, anhydrous",
+        "class": "2.2 (Non-Flammable Gas) / 2.3 (Toxic Inhalation)",
+        "erg": "125",
+        "placard": "Non-Flammable Gas / Inhalation Hazard",
+        "isolation": "Isolate 100m (330 ft) all directions; large spill downwind 0.6–3.4 mi.",
+        "notes": "Corrosive vapors; water spray reduces vapor cloud."
+    },
+    "1017": {
+        "name": "Chlorine",
+        "class": "2.3 (Toxic Gas) / 5.1 / 8",
+        "erg": "124",
+        "placard": "Poison Gas (Inhalation Hazard)",
+        "isolation": "Isolate 60m (200 ft) all directions; large spill downwind 1.5–4.7 mi.",
+        "notes": "Heavier than air; collects in low-lying areas."
+    },
+    "1075": {
+        "name": "Petroleum gases, liquefied (LPG / Propane)",
+        "class": "2.1 (Flammable Gas)",
+        "erg": "115",
+        "placard": "Flammable Gas",
+        "isolation": "Isolate 100m (330 ft); tank fire isolate 1,600m (1 mile).",
+        "notes": "BLEVE hazard if tank is exposed to direct flame."
+    },
+    "1202": {
+        "name": "Diesel fuel / Gas oil / Heating oil, light",
+        "class": "3 (Flammable / Combustible Liquid)",
+        "erg": "128",
+        "placard": "Flammable / Combustible (1202)",
+        "isolation": "Isolate 50m (150 ft); tank fire isolate 800m (1/2 mile).",
+        "notes": "Prevent runoff into waterways and storm sewers."
+    },
+    "1203": {
+        "name": "Gasoline / Motor spirit / Petrol",
+        "class": "3 (Flammable Liquid)",
+        "erg": "128",
+        "placard": "Flammable (1203)",
+        "isolation": "Isolate 50m (150 ft); tank fire isolate 800m (1/2 mile).",
+        "notes": "Vapors heavier than air; flashback hazard from ignition sources."
+    },
+    "1263": {
+        "name": "Paint or Paint related material",
+        "class": "3 (Flammable Liquid)",
+        "erg": "128",
+        "placard": "Flammable",
+        "isolation": "Isolate 50m (150 ft); tank fire isolate 800m (1/2 mile).",
+        "notes": "Use alcohol-resistant foam or dry chemical for fire."
+    },
+    "1789": {
+        "name": "Hydrochloric acid",
+        "class": "8 (Corrosive)",
+        "erg": "157",
+        "placard": "Corrosive",
+        "isolation": "Isolate 50m (150 ft); spill downwind 0.2–1.1 mi.",
+        "notes": "Reacts with metals to release flammable hydrogen gas."
+    },
+    "1805": {
+        "name": "Phosphoric acid, solution",
+        "class": "8 (Corrosive)",
+        "erg": "154",
+        "placard": "Corrosive",
+        "isolation": "Isolate 50m (150 ft); fire isolate 800m (1/2 mile).",
+        "notes": "Non-combustible; contact causes severe skin/eye burns."
+    },
+    "1824": {
+        "name": "Sodium hydroxide solution (Caustic soda)",
+        "class": "8 (Corrosive)",
+        "erg": "154",
+        "placard": "Corrosive",
+        "isolation": "Isolate 50m (150 ft); fire isolate 800m (1/2 mile).",
+        "notes": "Generates heat when mixed with water or acids."
+    },
+    "1830": {
+        "name": "Sulfuric acid (with >51% acid)",
+        "class": "8 (Corrosive)",
+        "erg": "137",
+        "placard": "Corrosive",
+        "isolation": "Isolate 50m (150 ft); fire isolate 800m (1/2 mile).",
+        "notes": "DO NOT use water directly on spilled acid (violent heat reaction)."
+    },
+    "1993": {
+        "name": "Flammable liquid, n.o.s.",
+        "class": "3 (Flammable Liquid)",
+        "erg": "128",
+        "placard": "Flammable",
+        "isolation": "Isolate 50m (150 ft); tank fire isolate 800m (1/2 mile).",
+        "notes": "Check shipping paper technical name in parentheses."
+    },
+    "2794": {
+        "name": "Batteries, wet, filled with acid",
+        "class": "8 (Corrosive)",
+        "erg": "154",
+        "placard": "Corrosive",
+        "isolation": "Isolate 25m (75 ft); fire isolate 800m (1/2 mile).",
+        "notes": "Electrolyte is sulfuric acid; keep upright and dry."
+    },
+    "3082": {
+        "name": "Environmentally hazardous substance, liquid, n.o.s.",
+        "class": "9 (Miscellaneous)",
+        "erg": "171",
+        "placard": "Class 9",
+        "isolation": "Isolate 25m (75 ft); fire isolate 800m (1/2 mile).",
+        "notes": "Dike spill to prevent contamination of soil/waterways."
+    },
+    "3264": {
+        "name": "Corrosive liquid, acidic, inorganic, n.o.s.",
+        "class": "8 (Corrosive)",
+        "erg": "154",
+        "placard": "Corrosive",
+        "isolation": "Isolate 50m (150 ft); fire isolate 800m (1/2 mile).",
+        "notes": "Check shipping paper for exact chemical constituent."
+    },
+    "3480": {
+        "name": "Lithium ion batteries",
+        "class": "9 (Miscellaneous)",
+        "erg": "147",
+        "placard": "Class 9 (Lithium Battery)",
+        "isolation": "Isolate 25m (75 ft); fire isolate 800m (1/2 mile).",
+        "notes": "Thermal runaway/re-ignition risk; cool with large amounts of water."
+    }
+}
+
+MAJOR_TRUCK_STOP_REGEX = (
+    r"Pilot|Flying J|Love's|Loves|TravelCenters|Travel Centers|\bTA\b|\bTA Express\b|"
+    r"Petro|Sapp Bros|Ambest|Roady's|Roadys|One9|Bosselmann|Iowa 80|Kenly 95|"
+    r"Little America|Jubitz|Town Pump|Maverik.*Truck|Coffee Cup Fuel"
+)
+
+MAJOR_CHAIN_KEYWORDS = (
+    "pilot", "flying j", "love's", "loves", "travelcenters", "travel center",
+    "ta ", "ta-", "ta express", "petro", "sapp bros", "ambest", "roady's",
+    "roadys", "one9", "bosselmann", "iowa 80", "kenly 95", "little america",
+    "jubitz", "town pump", "coffee cup"
+)
+
 DIR_CONFIG = {
     "Northbound": {"abbr": "NB", "opp_tokens": {"S", "SB", "SOUTH", "SOUTHBOUND"}, "bearing": 0, "dlat": 0.06, "dlon": 0.0},
     "Southbound": {"abbr": "SB", "opp_tokens": {"N", "NB", "NORTH", "NORTHBOUND"}, "bearing": 180, "dlat": -0.06, "dlon": 0.0},
@@ -109,6 +247,13 @@ def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def is_major_truck_stop(name: str, brand: str = "") -> bool:
+    combined = f" {name} {brand} ".lower()
+    if any(kw in combined for kw in MAJOR_CHAIN_KEYWORDS):
+        return True
+    return bool(re.search(r"\bTA\b", f"{name} {brand}"))
+
+
 def is_opposite_direction_only(roads: list[str], direction: str) -> bool:
     """Returns True if every road tag on an incident belongs strictly to the opposite travel direction."""
     opp_tokens = DIR_CONFIG[direction]["opp_tokens"]
@@ -120,7 +265,6 @@ def is_opposite_direction_only(roads: list[str], direction: str) -> bool:
         if tokens & opp_tokens:
             tagged_opposite += 1
         else:
-            # At least one tag matches our direction or is bidirectional/untagged
             return False
     return tagged_opposite == len(roads)
 
@@ -315,7 +459,6 @@ async def get_tomtom_traffic(session: aiohttp.ClientSession, rte_lat: float, rte
                         if not road_str:
                             continue
 
-                        # Skip incidents tagged strictly for the opposite direction of travel
                         if is_opposite_direction_only(roads, direction):
                             continue
 
@@ -409,6 +552,70 @@ async def get_osm_stops(session: aiohttp.ClientSession, lat: float, lon: float, 
     return "None mapped within ~25 mi — check 511 DOT map below."
 
 
+async def lookup_un_live(session: aiohttp.ClientSession, clean_query: str):
+    """Queries NIH PubChem / CAMEO data for any UN/NA number or chemical name."""
+    search_term = f"UN{clean_query}" if clean_query.isdigit() else clean_query
+    encoded = urllib.parse.quote(search_term)
+    cid_url = f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{encoded}/cids/JSON"
+
+    cid = None
+    try:
+        async with session.get(cid_url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                cids = data.get("IdentifierList", {}).get("CID", [])
+                if cids:
+                    cid = cids[0]
+    except Exception:
+        return None
+
+    if not cid:
+        return None
+
+    view_url = f"https://pubchem.ncbi.nlm.nih.gov/rest/pug_view/data/compound/{cid}/JSON"
+    try:
+        async with session.get(view_url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status != 200:
+                return None
+            vdata = await resp.json()
+    except Exception:
+        return None
+
+    record = vdata.get("Record", {})
+    title = record.get("RecordTitle", search_term)
+
+    def find_section_strings(sections, target_headings):
+        found = []
+        for sec in sections:
+            heading = sec.get("TOCHeading", "")
+            if any(t.lower() in heading.lower() for t in target_headings):
+                for info in sec.get("Information", []):
+                    for val in info.get("Value", {}).get("StringWithMarkup", []):
+                        txt = val.get("String", "").strip()
+                        if txt and txt not in found:
+                            found.append(txt)
+            if "Section" in sec:
+                found.extend(find_section_strings(sec["Section"], target_headings))
+        return found
+
+    top_sections = record.get("Section", [])
+    dot_info = find_section_strings(top_sections, ["DOT Emergency Guidelines", "DOT Label", "Shipping Name", "UN Number"])
+    erg_info = find_section_strings(top_sections, ["Emergency Response", "Isolation", "Fire Fighting", "Spill"])
+
+    summary_lines = dot_info[:4] if dot_info else ["Listed hazardous material — verify exact UN/PG on shipping papers."]
+    response_lines = erg_info[:2] if erg_info else ["Refer to PHMSA Emergency Response Guidebook (ERG) for evacuation/isolation distances."]
+
+    dot_text = "\n".join(f"• {line[:220]}" for line in summary_lines)[:1000]
+    erg_text = "\n".join(f"• {line[:450]}" for line in response_lines)[:1000]
+
+    return {
+        "title": title,
+        "cid": cid,
+        "dot_text": dot_text,
+        "erg_text": erg_text
+    }
+
+
 @bot.tree.command(name="roadcheck", description="Get live weather, wind impact, traffic, chain laws, and stops along your route")
 @app_commands.describe(
     route="Interstate or US Route (e.g., I-81, US-23, US-50)",
@@ -463,8 +670,196 @@ async def roadcheck(interaction: discord.Interaction, route: str, direction: app
     await interaction.followup.send(embed=embed, view=view)
 
 
-import asyncio
-from aiohttp import web
+@bot.tree.command(name="hazmat", description="Look up ANY UN/NA hazmat number, placard, ERG guide, and isolation rules")
+@app_commands.describe(query="4-digit UN/NA number (e.g., 1203, 1090, 2031) or chemical name (e.g., Acetone)")
+async def hazmat(interaction: discord.Interaction, query: str):
+    clean = query.upper().replace("UN", "").replace("NA", "").strip()
+    match_un = None
+    match_data = None
+
+    if clean in HAZMAT_DB:
+        match_un = clean
+        match_data = HAZMAT_DB[clean]
+    else:
+        for un, data in HAZMAT_DB.items():
+            if clean.lower() in data["name"].lower():
+                match_un = un
+                match_data = data
+                break
+
+    if match_data:
+        embed = discord.Embed(
+            title=f"☣️ UN {match_un} — {match_data['name']}",
+            color=discord.Color.orange()
+        )
+        embed.add_field(name="Hazard Class", value=match_data["class"], inline=True)
+        embed.add_field(name="ERG Guide #", value=f"**Guide {match_data['erg']}**", inline=True)
+        embed.add_field(name="Placard", value=match_data["placard"], inline=True)
+        embed.add_field(name="Initial Isolation / Evacuation", value=match_data["isolation"], inline=False)
+        embed.add_field(name="Driver / First-Responder Notes", value=match_data["notes"], inline=False)
+        embed.set_footer(text="Reference only — always follow shipping papers, SDS, and official PHMSA ERG.")
+
+        cameo_url = f"https://cameochemicals.noaa.gov/search/simple?query={urllib.parse.quote(match_un)}"
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Open NOAA CAMEO / ERG Sheet", url=cameo_url, style=discord.ButtonStyle.link))
+
+        await interaction.response.send_message(embed=embed, view=view)
+        return
+
+    await interaction.response.defer(thinking=True)
+    async with aiohttp.ClientSession() as session:
+        live = await lookup_un_live(session, clean)
+
+    if not live:
+        await interaction.followup.send(
+            f"❌ Could not find a UN/NA match for **{query}**. Try a 4-digit UN number (e.g., `1090`, `1823`, `2031`) or chemical name."
+        )
+        return
+
+    label = f"UN {clean} — {live['title']}" if clean.isdigit() else live["title"]
+    embed = discord.Embed(
+        title=f"☣️ {label}",
+        color=discord.Color.orange()
+    )
+    embed.add_field(name="DOT / UN Classification Details", value=live["dot_text"], inline=False)
+    embed.add_field(name="Emergency Response & Handling", value=live["erg_text"], inline=False)
+    embed.set_footer(text="Source: NIH PubChem / DOT ERG • Always verify against shipping papers & SDS.")
+
+    cameo_url = f"https://cameochemicals.noaa.gov/search/simple?query={urllib.parse.quote(clean)}"
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Open Full NOAA CAMEO / ERG Sheet", url=cameo_url, style=discord.ButtonStyle.link))
+
+    await interaction.followup.send(embed=embed, view=view)
+
+
+@bot.tree.command(name="truckstops", description="Find major commercial truck stops (Pilot, Flying J, Love's, TA, Petro, etc.) within ~25 mi")
+@app_commands.describe(
+    city="City or town name (e.g., Wytheville)",
+    state="2-letter state abbreviation (e.g., VA, OH, MD)"
+)
+async def truckstops(interaction: discord.Interaction, city: str, state: str):
+    await interaction.response.defer(thinking=True)
+    st = state.strip().upper()
+    cty = city.strip().title()
+
+    async with aiohttp.ClientSession() as session:
+        loc = await geocode_location(session, "I-0", cty, st)
+        if not loc:
+            await interaction.followup.send(f"❌ Could not find **{cty}, {st}**. Check spelling and use a 2-letter state code.")
+            return
+
+        _, _, lat, lon = loc
+        s, w, n, e = lat - 0.36, lon - 0.45, lat + 0.36, lon + 0.45
+        overpass_query = f"""
+        [out:json][timeout:10];
+        (
+          node["amenity"="fuel"]["name"~"{MAJOR_TRUCK_STOP_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["amenity"="fuel"]["name"~"{MAJOR_TRUCK_STOP_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          node["amenity"="fuel"]["brand"~"{MAJOR_TRUCK_STOP_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["amenity"="fuel"]["brand"~"{MAJOR_TRUCK_STOP_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          node["highway"="services"]["name"~"{MAJOR_TRUCK_STOP_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+          way["highway"="services"]["name"~"{MAJOR_TRUCK_STOP_REGEX}",i]({s:.4f},{w:.4f},{n:.4f},{e:.4f});
+        );
+        out center 30;
+        """
+
+        mirrors = [
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter"
+        ]
+        stops = []
+        seen_locations = []
+
+        for url in mirrors:
+            try:
+                async with session.post(url, data={"data": overpass_query}, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        continue
+                    osm_data = await resp.json()
+                    for el in osm_data.get("elements", []):
+                        tags = el.get("tags", {})
+                        name = tags.get("name") or tags.get("brand") or ""
+                        brand = tags.get("brand", "")
+                        if not is_major_truck_stop(name, brand):
+                            continue
+
+                        s_lat = el.get("lat") or el.get("center", {}).get("lat")
+                        s_lon = el.get("lon") or el.get("center", {}).get("lon")
+                        if not s_lat or not s_lon:
+                            continue
+                        s_lat, s_lon = float(s_lat), float(s_lon)
+
+                        if any(haversine_miles(s_lat, s_lon, prev_lat, prev_lon) < 0.25 for prev_lat, prev_lon in seen_locations):
+                            continue
+                        seen_locations.append((s_lat, s_lon))
+
+                        dist = haversine_miles(lat, lon, s_lat, s_lon)
+                        display_name = name if name.lower() != brand.lower() and brand and brand.lower() not in name.lower() else (name or brand)
+
+                        street = tags.get("addr:street", "")
+                        exit_ref = tags.get("ref", "")
+                        detail = f" ({street})" if street else (f" (Exit {exit_ref})" if exit_ref else "")
+
+                        amenities = []
+                        if tags.get("shower") == "yes":
+                            amenities.append("Showers")
+                        if tags.get("toilets") == "yes":
+                            amenities.append("Restrooms")
+                        if tags.get("hgv") == "yes":
+                            amenities.append("HGV Lanes")
+
+                        tag_str = f" `[{', '.join(amenities)}]`" if amenities else ""
+                        stops.append((dist, f"• **{display_name}**{detail} — **~{dist:.1f} mi**{tag_str}"))
+                    if stops:
+                        break
+            except Exception:
+                continue
+
+        if not stops and TOMTOM_API_KEY:
+            for chain_query in ("Pilot Flying J", "Love's Travel Stop", "TravelCenters of America", "Petro Stopping Center"):
+                try:
+                    tt_url = (
+                        f"https://api.tomtom.com/search/2/search/{urllib.parse.quote(chain_query)}.json"
+                        f"?key={TOMTOM_API_KEY}&lat={lat:.5f}&lon={lon:.5f}&radius=40000&limit=5"
+                    )
+                    async with session.get(tt_url) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            for r in data.get("results", []):
+                                name = r.get("poi", {}).get("name", "")
+                                if not is_major_truck_stop(name):
+                                    continue
+                                pos = r.get("position", {})
+                                s_lat, s_lon = float(pos.get("lat", 0)), float(pos.get("lon", 0))
+                                if any(haversine_miles(s_lat, s_lon, prev_lat, prev_lon) < 0.25 for prev_lat, prev_lon in seen_locations):
+                                    continue
+                                seen_locations.append((s_lat, s_lon))
+                                dist = r.get("dist", 0) / 1609.34
+                                addr = r.get("address", {}).get("streetName", "")
+                                detail = f" ({addr})" if addr else ""
+                                stops.append((dist, f"• **{name}**{detail} — **~{dist:.1f} mi**"))
+                except Exception:
+                    continue
+
+    if not stops:
+        await interaction.followup.send(f"No major chain truck stops found within ~25 miles of **{cty}, {st}**.")
+        return
+
+    stops.sort(key=lambda x: x[0])
+    top_stops = [line for _, line in stops[:10]]
+
+    embed = discord.Embed(
+        title=f"⛽ Major Truck Stops Near {cty}, {st}",
+        description="\n".join(top_stops),
+        color=discord.Color.green()
+    )
+    embed.set_footer(text="Major travel centers (Pilot, Flying J, Love's, TA, Petro, Sapp Bros, etc.) within ~25 mi")
+
+    maps_url = f"https://www.google.com/maps/search/Pilot+Flying+J+Loves+TA+Petro/@{lat},{lon},11z"
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Open Truck Stops in Google Maps", url=maps_url, style=discord.ButtonStyle.link))
+
+    await interaction.followup.send(embed=embed, view=view)
 
 
 async def handle_health(request):
