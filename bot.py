@@ -306,8 +306,15 @@ class RoadCheckBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        synced = await self.tree.sync()
-        print(f"Synced {len(synced)} slash command(s).")
+        if os.getenv("SYNC_COMMANDS", "1") == "1":
+            try:
+                synced = await self.tree.sync()
+                print(f"Synced {len(synced)} slash command(s).")
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    print("⚠️ Rate-limited on command sync (429). Skipping sync—existing commands still work.")
+                else:
+                    raise
 
 
 bot = RoadCheckBot()
